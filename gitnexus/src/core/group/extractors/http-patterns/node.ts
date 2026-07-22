@@ -33,13 +33,22 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
 // class_declaration / method_definition — they're siblings in the
 // surrounding class_body / program node. We therefore match the
 // decorator standalone and walk to its related class/method in JS.
+//
+// Handles both call shapes NestJS accepts for the first argument:
+//   - string/template literal: `@Controller('prefix')`
+//   - object literal: `@Controller({ path: 'prefix', version: '1' })` — the
+//     `@prefix` capture binds to the whole object node in this case, and
+//     `scanBundle` below reads the `path` key off it via `readStringProp`
+//     (the SAME helper the jQuery `$.ajax` / axios object-form consumers
+//     use). Other object keys (`version`, `host`, `scope`) are ignored —
+//     URI versioning is a bootstrap-level concern, out of scope here.
 const NEST_CONTROLLER_SPEC: PatternSpec<Record<string, never>> = {
   meta: {},
   query: `
     (decorator
       (call_expression
         function: (identifier) @dec (#eq? @dec "Controller")
-        arguments: (arguments . [(string) (template_string)] @prefix))) @ctrl_decorator
+        arguments: (arguments . [(string) (template_string) (object)] @prefix))) @ctrl_decorator
   `,
 };
 
@@ -344,13 +353,19 @@ function scanBundle(bundle: NodePatternBundle, tree: Parser.Tree): HttpDetection
   const importMap = buildImportMap(tree);
 
   // NestJS: collect `@Controller('prefix')` class decorators, keyed by
-  // the `class_declaration` they decorate.
+  // the `class_declaration` they decorate. The `@prefix` capture is either
+  // a string/template-literal node (unquote directly) or a whole object
+  // literal node (`@Controller({ path: 'x', ... })` — resolve the `path`
+  // key via `readStringProp`, same as the jQuery/axios object-form specs).
   const prefixByClassId = new Map<number, string>();
   for (const match of runCompiledPatterns(bundle.controller, tree)) {
     const prefixNode = match.captures.prefix;
     const decoratorNode = match.captures.ctrl_decorator;
     if (!prefixNode || !decoratorNode) continue;
-    const prefix = unquoteLiteral(prefixNode.text);
+    const prefix =
+      prefixNode.type === 'object'
+        ? readStringProp(prefixNode, ['path'])
+        : unquoteLiteral(prefixNode.text);
     if (prefix === null) continue;
     const classNode = findDecoratedClass(decoratorNode);
     if (!classNode) continue;

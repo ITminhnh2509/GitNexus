@@ -328,10 +328,15 @@ export interface ExtractedDecoratorRoute {
    */
   routePathOperands?: Operand[];
   /**
-   * FastAPI `app.include_router(prefix='/x')` prefix that applies to
-   * this route. Filled by parse-impl after cross-file aggregation; the
-   * routes phase joins it via `normalizeExtractedRoutePath`. `null` /
-   * absent ⇒ no prefix applies.
+   * A prefix that applies to this route, from either of two sources:
+   *   - FastAPI `app.include_router(prefix='/x')` — filled by parse-impl
+   *     after cross-file aggregation (the router mount can live in a
+   *     different file than the route).
+   *   - NestJS `@Controller('x')` / `@Controller({ path: 'x' })` — filled
+   *     directly at extraction time (same file, same class), since NestJS
+   *     controller prefixes never cross files.
+   * Either way the routes phase joins it with `routePath` via
+   * `normalizeExtractedRoutePath`. `null` / absent ⇒ no prefix applies.
    */
   prefix?: string | null;
   /**
@@ -1143,6 +1148,98 @@ const ROUTE_DECORATOR_NAMES = new Set([
   'PatchMapping',
 ]);
 
+/**
+ * For a standalone class-level `decorator` node (NestJS `@Controller`), find
+ * the `class_declaration` it decorates. In tree-sitter-typescript a decorator
+ * is a SIBLING of the class_declaration at program/export_statement level
+ * (not a child) — walk forward through siblings, unwrapping an
+ * `export_statement` wrapper, until the class is found. Mirrors
+ * `findDecoratedClass` (Case 1) in group/extractors/http-patterns/node.ts;
+ * duplicated locally since this worker module does not import the group
+ * extractors package.
+ */
+function findDecoratedClassNode(decoratorNode: SyntaxNode): SyntaxNode | null {
+  const parent = decoratorNode.parent;
+  if (!parent) return null;
+  for (let i = 0; i < parent.namedChildCount; i++) {
+    const child = parent.namedChild(i);
+    if (!child || child.id !== decoratorNode.id) continue;
+    for (let j = i + 1; j < parent.namedChildCount; j++) {
+      const next = parent.namedChild(j);
+      if (!next) continue;
+      if (next.type === 'decorator') continue; // adjacent decorators stack
+      if (next.type === 'class_declaration') return next;
+      if (next.type === 'export_statement') {
+        for (let k = 0; k < next.namedChildCount; k++) {
+          const inner = next.namedChild(k);
+          if (inner?.type === 'class_declaration') return inner;
+        }
+      }
+      break;
+    }
+    break;
+  }
+  return null;
+}
+
+/**
+ * Read the `path` key's string/template-literal value off a NestJS
+ * `@Controller({ path: 'x', version: '1', ... })` object-literal argument
+ * (`@decorator.arg_object` in TYPESCRIPT_QUERIES). Other keys (`version`,
+ * `host`, `scope`) are ignored — URI versioning is a bootstrap-level
+ * concern, out of scope for route-path prefix extraction. Mirrors
+ * `readStringProp` in group/extractors/http-patterns/node.ts; duplicated
+ * locally for the same reason as `findDecoratedClassNode` above.
+ */
+function readNestControllerPathProp(objectNode: SyntaxNode): string | undefined {
+  for (let i = 0; i < objectNode.namedChildCount; i++) {
+    const pair = objectNode.namedChild(i);
+    if (!pair || pair.type !== 'pair') continue;
+    const keyNode = pair.childForFieldName('key');
+    const valueNode = pair.childForFieldName('value');
+    if (!keyNode || !valueNode || keyNode.text !== 'path') continue;
+    if (valueNode.type !== 'string' && valueNode.type !== 'template_string') continue;
+    const raw = valueNode.text;
+    const first = raw[0];
+    const last = raw[raw.length - 1];
+    if ((first === '"' || first === "'" || first === '`') && last === first && raw.length >= 2) {
+      return raw.slice(1, -1);
+    }
+    return raw;
+  }
+  return undefined;
+}
+
+type QueryMatchLike = { captures: Array<{ name: string; node: SyntaxNode }> };
+
+/**
+ * Pre-scan a file's query matches for NestJS `@Controller(...)` class
+ * decorators (string, template-literal, or object `path` form) and return
+ * their prefix keyed by the decorated class_declaration node's `.id`
+ * (unique within this file's parse tree). Run once, BEFORE the main
+ * capture-processing loop below, so the `@Get`/`@Post`/... method-decorator
+ * handling in that loop can look up its enclosing class's prefix regardless
+ * of match iteration order (tree-sitter does not guarantee a single query's
+ * matches arrive in source order across unrelated pattern captures).
+ */
+function buildNestControllerPrefixByClassId(
+  matches: readonly QueryMatchLike[],
+): Map<number, string> {
+  const prefixByClassId = new Map<number, string>();
+  for (const match of matches) {
+    const cm: Record<string, SyntaxNode> = {};
+    for (const c of match.captures) cm[c.name] = c.node;
+    if (cm['decorator.name']?.text !== 'Controller' || !cm['decorator']) continue;
+    const argObject = cm['decorator.arg_object'];
+    const prefix = argObject ? readNestControllerPathProp(argObject) : cm['decorator.arg']?.text;
+    if (prefix === undefined) continue;
+    const classNode = findDecoratedClassNode(cm['decorator']);
+    if (!classNode) continue;
+    prefixByClassId.set(classNode.id, prefix);
+  }
+  return prefixByClassId;
+}
+
 // ============================================================================
 // ORM Query Detection (Prisma + Supabase)
 // ============================================================================
@@ -1314,6 +1411,10 @@ const processFileGroup = (
       continue;
     }
     const concreteTypedefRanges = buildConcreteTypedefDefinitionRanges(matches);
+    // NestJS `@Controller(...)` prefixes, pre-scanned once per file (see
+    // buildNestControllerPrefixByClassId above). Empty for non-TypeScript
+    // files and TS files with no @Controller decorator at all.
+    const nestControllerPrefixByClassId = buildNestControllerPrefixByClassId(matches);
 
     const provider = getProvider(language);
 
@@ -1498,10 +1599,12 @@ const processFileGroup = (
       if (captureMap['decorator'] && captureMap['decorator.name']) {
         const decoratorName = captureMap['decorator.name'].text;
         const decoratorArg = captureMap['decorator.arg']?.text;
-        // #2391: the first positional arg captured as either a string node
-        // (`arg_str`, present even for the empty-string literal `""` which has no
-        // `string_content`) or a non-literal expression (`arg_expr`: an
-        // identifier or a `+`-concatenation).
+        // #2391 (Python) / TYPESCRIPT_QUERIES (TS, mirrors the same shape):
+        // the first positional arg captured as either a string node
+        // (`arg_str`, present even for the empty-string literal `""` which has
+        // no `string_content` in Python or `string_fragment` in TS) or a
+        // non-literal expression (`arg_expr`: an identifier or a
+        // `+`-concatenation — Python only, TS has no equivalent capture).
         const decoratorArgStr = captureMap['decorator.arg_str'];
         const decoratorArgExpr = captureMap['decorator.arg_expr'];
         const decoratorReceiver = captureMap['decorator.receiver']?.text;
@@ -1517,12 +1620,23 @@ const processFileGroup = (
           const httpMethod = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)
             ? method
             : 'GET';
+          // NestJS: attach the enclosing class's @Controller prefix (collected
+          // by the pre-scan above), if any. `normalizeExtractedRoutePath` in
+          // the routes phase joins `prefix` with `routePath` the same way it
+          // does for every other decoratorRoutes.prefix source (e.g.
+          // FastAPI's include_router).
+          const enclosingClass =
+            nestControllerPrefixByClassId.size > 0 ? findEnclosingClassNode(decoratorNode) : null;
+          const nestPrefix = enclosingClass
+            ? nestControllerPrefixByClassId.get(enclosingClass.id)
+            : undefined;
           const base = {
             filePath: file.path,
             httpMethod,
             decoratorName,
             lineNumber: decoratorNode.startPosition.row + lineOffset,
             ...(decoratorReceiver ? { decoratorReceiver } : {}),
+            ...(nestPrefix !== undefined ? { prefix: nestPrefix } : {}),
           };
           if (decoratorArgStr) {
             // String-literal path (the fast path, unchanged). Empty-string

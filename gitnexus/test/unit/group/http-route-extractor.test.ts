@@ -2566,6 +2566,61 @@ export class OrdersController {
       expect(patchRoute).toBeDefined();
       expect(patchRoute?.symbolName).toBe('updateOrder');
     });
+
+    it('extracts NestJS controller decorators — object-form prefix with version', async () => {
+      // Real-world shape: @Controller({ path: 'wpm', version: '1' }) — only
+      // the `path` key composes the route prefix; `version` is a
+      // bootstrap-level URI-versioning concern, ignored here.
+      const dir = path.join(tmpDir, 'nestjs-object-prefix');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'wpm.controller.ts'),
+        `
+import { Controller, Get } from '@nestjs/common';
+
+@Controller({ path: 'wpm', version: '1' })
+export class WpmController {
+  @Get('summary')
+  getSummary() {
+    return {};
+  }
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider');
+
+      const summaryRoute = providers.find((c) => c.contractId === 'http::GET::/wpm/summary');
+      expect(summaryRoute).toBeDefined();
+      expect(summaryRoute?.symbolName).toBe('getSummary');
+    });
+
+    it('extracts NestJS controller decorators — object-form prefix without version', async () => {
+      const dir = path.join(tmpDir, 'nestjs-object-prefix-no-version');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'assistant.controller.ts'),
+        `
+import { Controller, Post } from '@nestjs/common';
+
+@Controller({ path: 'assistant' })
+export class AssistantController {
+  @Post('chat')
+  chat() {
+    return {};
+  }
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const providers = contracts.filter((c) => c.role === 'provider');
+
+      const chatRoute = providers.find((c) => c.contractId === 'http::POST::/assistant/chat');
+      expect(chatRoute).toBeDefined();
+      expect(chatRoute?.symbolName).toBe('chat');
+    });
   });
 
   describe('consumer extraction — fetch patterns', () => {

@@ -355,11 +355,31 @@ export const TYPESCRIPT_QUERIES = `
   arguments: (arguments
     (string (string_fragment) @http_client.url))) @http_client
 
-; Decorators: @Controller, @Get, @Post, etc.
+; Decorators: @Controller, @Get, @Post, etc. The first argument shape is
+; captured under three names, mirroring the Python decorator query below:
+;   - @decorator.arg_str: the whole string node, present whenever the arg
+;     IS a string literal (even an empty one, which has no string_fragment
+;     child) — this is what parse-worker.ts's decoratorArgStr check uses
+;     to decide "a route-eligible string arg was given".
+;   - @decorator.arg: the unquoted fragment text (absent for an empty
+;     string literal — a valid path under an outer prefix).
+;   - @decorator.arg_object: the whole object node, for NestJS's object-form
+;     @Controller({ path: 'x', version: '1' }). No dedicated key-matching
+;     predicate here (nested predicates inside a bracketed alternation are
+;     unreliable across tree-sitter binding versions) — parse-worker.ts
+;     reads the 'path' key off @decorator.arg_object in JS instead, the
+;     same way the object-form consumers in
+;     group/extractors/http-patterns/node.ts do via readStringProp.
+; Template-literal decorator args (e.g. @Get with a template string) are
+; intentionally NOT captured — matches prior behavior, out of scope here.
 (decorator
   (call_expression
     function: (identifier) @decorator.name
-    arguments: (arguments (string (string_fragment) @decorator.arg)?))) @decorator
+    arguments: (arguments
+      [
+        (string (string_fragment)? @decorator.arg) @decorator.arg_str
+        (object) @decorator.arg_object
+      ]?))) @decorator
 
 ; Express/Hono route registration: app.get('/path', handler), router.post('/path', fn)
 (call_expression
