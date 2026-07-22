@@ -1,5 +1,6 @@
 import type { ContractType, CrossLink, GroupManifestLink, StoredContract } from '../types.js';
 import type { CypherExecutor } from '../contract-extractor.js';
+import { methodFromRouteReason } from './http-route-extractor.js';
 
 import { logger } from '../../logger.js';
 export interface ManifestExtractResult {
@@ -233,19 +234,45 @@ export class ManifestExtractor {
         // The contract may also use the explicit-method form "GET::/api/orders"
         // recommended by buildContractId. Strip the METHOD:: prefix before
         // normalizing — otherwise `normalizeRoutePath('GET::/api/orders')`
-        // returns `/GET::/api/orders` and never matches Route.name. The
-        // captured method is not yet used to constrain the Cypher query
-        // (method-aware HANDLES_ROUTE matching is a future enhancement).
+        // returns `/GET::/api/orders` and never matches Route.name.
         const parsed = parseHttpContract(link.contract);
         const normalized = normalizeRoutePath(parsed.path);
-        rows = await executor(
+        // Method-aware HANDLES_ROUTE matching: route.name is URL-only, so two
+        // different handlers registering the same route.name under different
+        // verbs (e.g. GET /compare in one controller, POST /compare in
+        // another) are indistinguishable by name alone. Fetch every handler
+        // at this route.name (not just the first), then — only when the
+        // manifest contract specifies a method — prefer the row whose verb
+        // matches. `LIMIT 20` bounds the fetch to the realistic number of
+        // distinct verbs/handlers a single route.name can carry.
+        const candidateRows = await executor(
           `MATCH (handler)-[r:CodeRelation {type: 'HANDLES_ROUTE'}]->(route:Route)
            WHERE route.name = $normalized
-           RETURN handler.id AS uid, handler.name AS name, handler.filePath AS filePath
+           RETURN handler.id AS uid, handler.name AS name, handler.filePath AS filePath,
+                  route.method AS routeMethod, r.reason AS routeReason
            ORDER BY handler.filePath ASC
-           LIMIT 1`,
+           LIMIT 20`,
           { normalized },
         );
+        if (parsed.method && candidateRows.length > 1) {
+          // Prefer the persisted Route.method (set at ingestion for
+          // decorator/framework routes); fall back to the HANDLES_ROUTE
+          // edge's `reason` via `methodFromRouteReason` — the SAME mapping
+          // http-route-extractor.ts uses — for older indexes that never
+          // stored Route.method. A row with neither signal, or no row
+          // matching the parsed method at all, falls through to the
+          // pre-fix alphabetical-by-filePath behavior below (first row).
+          const methodMatch = candidateRows.find((row) => {
+            const routeMethod = String(row.routeMethod ?? '')
+              .trim()
+              .toUpperCase();
+            const method = routeMethod || methodFromRouteReason(String(row.routeReason ?? ''));
+            return method === parsed.method;
+          });
+          rows = methodMatch ? [methodMatch] : candidateRows.slice(0, 1);
+        } else {
+          rows = candidateRows.slice(0, 1);
+        }
       } else if (link.type === 'topic') {
         // Topic names aren't a first-class NodeLabel in the graph —
         // topics are referenced by function/method symbols (Kafka

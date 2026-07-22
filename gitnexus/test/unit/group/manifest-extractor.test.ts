@@ -587,6 +587,144 @@ describe('ManifestExtractor', () => {
     expect(provider?.symbolUid).toBe('uid-orders-list');
   });
 
+  it('resolves method-aware HANDLES_ROUTE when the same route name serves multiple verbs (GET vs POST /compare)', async () => {
+    // Real-world repro: scrim-analytics.controller.ts declares a GET /compare
+    // route and compositions.controller.ts (alphabetically LATER) declares an
+    // unrelated POST /compare route — same route.name, different files. Before
+    // the fix, `ORDER BY handler.filePath ASC LIMIT 1` anchored every http
+    // contract at that path to the alphabetically-first file regardless of
+    // method, so GET::/compare would incorrectly resolve to the POST handler.
+    const links: GroupManifestLink[] = [
+      {
+        from: 'gateway',
+        to: 'backend',
+        type: 'http',
+        contract: 'GET::/compare',
+        role: 'consumer',
+      },
+    ];
+
+    const dbExecutors = new Map<
+      string,
+      (cypher: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>[]>
+    >([
+      [
+        'backend',
+        async (_cypher, params) => {
+          if (params?.normalized !== '/compare') return [];
+          return [
+            {
+              uid: 'uid-compositions-compare',
+              name: 'compare',
+              filePath: 'src/compositions/compositions.controller.ts',
+              routeMethod: 'POST',
+              routeReason: 'decorator-Post',
+            },
+            {
+              uid: 'uid-scrim-compare',
+              name: 'compare',
+              filePath: 'src/scrim-analytics/scrim-analytics.controller.ts',
+              routeMethod: 'GET',
+              routeReason: 'decorator-Get',
+            },
+          ];
+        },
+      ],
+      ['gateway', async () => []],
+    ]);
+
+    const result = await extractor.extractFromManifest(links, dbExecutors);
+    const provider = result.contracts.find((c) => c.role === 'provider');
+
+    expect(provider?.symbolUid).toBe('uid-scrim-compare');
+    expect(provider?.symbolRef.filePath).toBe(
+      'src/scrim-analytics/scrim-analytics.controller.ts',
+    );
+  });
+
+  it('disambiguates by HANDLES_ROUTE edge reason when Route.method is absent (older index)', async () => {
+    const links: GroupManifestLink[] = [
+      {
+        from: 'gateway',
+        to: 'backend',
+        type: 'http',
+        contract: 'POST::/compare',
+        role: 'consumer',
+      },
+    ];
+
+    const dbExecutors = new Map<
+      string,
+      (cypher: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>[]>
+    >([
+      [
+        'backend',
+        async (_cypher, params) => {
+          if (params?.normalized !== '/compare') return [];
+          return [
+            {
+              uid: 'uid-compositions-compare',
+              name: 'compare',
+              filePath: 'src/compositions/compositions.controller.ts',
+              routeReason: 'decorator-Post',
+            },
+            {
+              uid: 'uid-scrim-compare',
+              name: 'compare',
+              filePath: 'src/scrim-analytics/scrim-analytics.controller.ts',
+              routeReason: 'decorator-Get',
+            },
+          ];
+        },
+      ],
+      ['gateway', async () => []],
+    ]);
+
+    const result = await extractor.extractFromManifest(links, dbExecutors);
+    const provider = result.contracts.find((c) => c.role === 'provider');
+
+    expect(provider?.symbolUid).toBe('uid-compositions-compare');
+  });
+
+  it('falls back to alphabetical-by-filePath when no HANDLES_ROUTE row matches the parsed method', async () => {
+    // Method parsed from the contract but no row's Route.method / edge reason
+    // maps to it (e.g. an older index that never persisted either signal) —
+    // must fall back to EXACTLY the pre-fix behavior, not drop the match.
+    const links: GroupManifestLink[] = [
+      {
+        from: 'gateway',
+        to: 'backend',
+        type: 'http',
+        contract: 'GET::/legacy',
+        role: 'consumer',
+      },
+    ];
+
+    const dbExecutors = new Map<
+      string,
+      (cypher: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>[]>
+    >([
+      [
+        'backend',
+        async (_cypher, params) => {
+          if (params?.normalized !== '/legacy') return [];
+          // Pre-sorted the way `ORDER BY handler.filePath ASC` would return
+          // them; neither row carries a method signal.
+          return [
+            { uid: 'uid-legacy-a', name: 'legacyA', filePath: 'src/a.ts' },
+            { uid: 'uid-legacy-b', name: 'legacyB', filePath: 'src/b.ts' },
+          ];
+        },
+      ],
+      ['gateway', async () => []],
+    ]);
+
+    const result = await extractor.extractFromManifest(links, dbExecutors);
+    const provider = result.contracts.find((c) => c.role === 'provider');
+
+    expect(provider?.symbolUid).toBe('uid-legacy-a');
+  });
+
   it('returns null cleanly when no Route matches explicit-method http contract', async () => {
     const links: GroupManifestLink[] = [
       {

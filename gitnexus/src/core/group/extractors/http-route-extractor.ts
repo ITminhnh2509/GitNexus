@@ -270,7 +270,10 @@ export function normalizeRepoRelPath(filePath: string): string {
 
 // ─── Graph row helpers ───────────────────────────────────────────────
 
-function methodFromRouteReason(reason: string): string | null {
+// Exported so manifest-extractor.ts's resolveSymbol can reuse the exact same
+// reason→method mapping for method-aware HANDLES_ROUTE disambiguation,
+// instead of re-implementing (and risking drift from) this regex.
+export function methodFromRouteReason(reason: string): string | null {
   const r = reason || '';
   if (/GetMapping|decorator-Get/i.test(r)) return 'GET';
   if (/PostMapping|decorator-Post/i.test(r)) return 'POST';
